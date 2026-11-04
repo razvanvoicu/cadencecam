@@ -23,6 +23,7 @@ import zio.json.*
   *                                                          counterSeenAt, counterExpiresAt, lastRepAt, settings
   *     events/{auto id}                                     Login or Logout, authentication session, timestamp
   *     peerSignals/{auto id}                                one step of a peer exchange
+  *     peerDiagnostics/{auto id}                            what a client reported about a pairing attempt
   *     sessions/{session id}                                startedAt, completedAt, endedBy, counter,
   *                                                          reps, repsAt, cadenceSum, elapsedSeconds
   *       traces/{trace id}                                  one captured recording (see TraceSchema)
@@ -38,6 +39,16 @@ private[sessions] object AccountSchema:
     */
   val traces = "traces"
   val peerSignals = "peerSignals"
+
+  /** What a client says about how a pairing is going, kept apart from the exchange it describes.
+    *
+    * One is filed on every ICE, gathering and connection change, so they outnumber the offers, answers and candidates
+    * several times over. Sharing a collection with the exchange is what stopped devices pairing: a reader takes the
+    * mailbox in order, a page at a time, and a drift of diagnostics can fill that page entirely -- leaving the offer it
+    * was waiting for beyond the end of it, where it is never reached. Nothing reads these as part of an exchange; they
+    * are kept so a pairing that failed can be read afterwards.
+    */
+  val peerDiagnostics = "peerDiagnostics"
 
   /** The old per-workout mailbox, retained only so deleting an older workout removes everything beneath it. */
   val signals = "signals"
@@ -140,6 +151,46 @@ private[sessions] object AccountSessions:
       val lastActivity = counterSeenAt.orElse(lastRepAt)
       counterExpiresAt.exists(expiry => !now.isBefore(expiry)) ||
       lastActivity.forall(activity => activity.isBefore(now.minus(idleAfter)))
+
+  /** How far back a peer exchange is worth reading. A link forms in seconds, so an older offer belongs to an attempt
+    * both ends have given up on, and answering one is worse than not answering.
+    */
+  val peerWindow: Duration = Duration.ofSeconds(120)
+
+  /** How many messages one read hands back. Enough for several whole exchanges: an offer, an answer and a handful of
+    * candidates each.
+    */
+  val peerPage = 64
+
+  /** Where a read starts: where the caller left off, but never further back than the window.
+    *
+    * The clamp is what stops a reader being stranded. A cursor only moves when there is something to move it past, so
+    * one that falls behind the window would otherwise stay there for as long as the client ran, reading the same stale
+    * page while every fresh offer piled up beyond its end.
+    */
+  private[sessions] def readFloor(since: Option[Instant], now: Instant): Instant =
+    val oldest = now.minus(peerWindow)
+    since.filter(_.isAfter(oldest)).getOrElse(oldest)
+
+  /** Where the next read should start, given the page this one read.
+    *
+    * Past whatever is being handed over, and no further: taking the newest of everything would advance past the other
+    * end's answer whenever the two were written in the same instant, and that answer would then never be handed on.
+    *
+    * A page which is full and holds nothing from the other end is the exception. Everything in it was filed by the
+    * caller, so there is nothing in it left to hand over, and leaving the cursor where it is would mean reading that
+    * same page for ever. Only a full page qualifies: a short one may still be growing, and the message that completes
+    * it may land in the instant the cursor would otherwise skip.
+    */
+  private[sessions] def nextCursor(
+      page: Seq[(String, Instant)],
+      mine: String,
+      floor: Instant
+  ): Instant =
+    val theirs = page.collect { case (from, at) if from != mine => at }
+    theirs.maxOption
+      .orElse(Option.when(page.sizeIs >= peerPage)(page.map(_._2).max))
+      .getOrElse(floor)
 
   /** The account's store, with the configured timeout. */
   def store(firestore: Firestore): ZIO[Any, Nothing, AccountSessionStore] =
@@ -610,6 +661,7 @@ private[sessions] final class AccountSessionStore(firestore: Firestore, idleAfte
     for
       _ <- nextPage
       _ <- deleteAll(account(name).collection(AccountSchema.peerSignals))
+      _ <- deleteAll(account(name).collection(AccountSchema.peerDiagnostics))
       _ <- deleteAll(account(name).collection(AccountSchema.events))
       _ <- GoogleFuture.fromApiFuture(account(name).delete())
       _ <- deleteAll(
@@ -672,6 +724,27 @@ private[sessions] final class AccountSessionStore(firestore: Firestore, idleAfte
       body: String,
       peer: String,
       at: Instant
+  ): Task[Unit] = post(name, AccountSchema.peerSignals, from, kind, body, peer, at)
+
+  /** Files what a client reported about a pairing, which no exchange ever reads. See [[AccountSchema.peerDiagnostics]].
+    */
+  def postDiagnostic(
+      name: String,
+      from: String,
+      kind: String,
+      body: String,
+      peer: String,
+      at: Instant
+  ): Task[Unit] = post(name, AccountSchema.peerDiagnostics, from, kind, body, peer, at)
+
+  private def post(
+      name: String,
+      collection: String,
+      from: String,
+      kind: String,
+      body: String,
+      peer: String,
+      at: Instant
   ): Task[Unit] =
     val fields = Map[String, AnyRef](
       "postedAt" -> stamp(at),
@@ -685,16 +758,30 @@ private[sessions] final class AccountSessionStore(firestore: Firestore, idleAfte
     GoogleFuture
       .fromApiFuture(
         account(name)
-          .collection(AccountSchema.peerSignals)
+          .collection(collection)
           .document()
           .create(fields.asJava)
       )
       .unit
 
+  /** Throws away exchange messages too old for any reader to want.
+    *
+    * The mailbox is account-level, because a dashboard has to reach the counter before a workout exists to file it
+    * under; nothing else removes from it, so without this it grows for the life of the account. Called when a fresh
+    * offer arrives, which is both the moment a new attempt begins and the moment everything before the window is
+    * certainly dead.
+    */
+  def prunePeerSignals(name: String, now: Instant): Task[Unit] =
+    deleteAll(
+      account(name)
+        .collection(AccountSchema.peerSignals)
+        .whereLessThan("postedAt", stamp(now.minus(AccountSessions.peerWindow)))
+    )
+
   /** Everything the other end has filed since the cursor, oldest first, with the position to ask from next time.
     *
-    * Anything older than a couple of minutes is passed over: a link forms in seconds, so an older offer belongs to an
-    * attempt both ends have given up on, and answering one is worse than not answering.
+    * The window and the cursor are [[AccountSessions.readFloor]] and [[AccountSessions.nextCursor]], which are where
+    * the rules about what a reader may miss are stated and tested.
     */
   def signalsFor(
       name: String,
@@ -702,12 +789,12 @@ private[sessions] final class AccountSessionStore(firestore: Firestore, idleAfte
       since: Option[Instant],
       now: Instant
   ): Task[(Seq[(String, String, String)], String)] =
-    val floor = since.getOrElse(now.minusSeconds(120))
+    val floor = AccountSessions.readFloor(since, now)
     val query = account(name)
       .collection(AccountSchema.peerSignals)
       .whereGreaterThan("postedAt", stamp(floor))
       .orderBy("postedAt", com.google.cloud.firestore.Query.Direction.ASCENDING)
-      .limit(64)
+      .limit(AccountSessions.peerPage)
     GoogleFuture
       .fromApiFuture(query.get())
       .map: found =>
@@ -719,14 +806,10 @@ private[sessions] final class AccountSessionStore(firestore: Firestore, idleAfte
             Option(document.getString("peer")).getOrElse("")
           )
         }
-        // Only past what is being handed over. Taking the newest of everything -- this end's own filings included --
-        // advances the cursor past the other end's answer whenever the two are written in the same instant, and that
-        // answer is then never handed on: the exchange stalls with both ends believing they have spoken.
-        val consumed = documents
-          .filter(document => document.getString("from") != mine)
-          .flatMap(document => Option(document.getTimestamp("postedAt")).map(_.toDate.toInstant))
-          .maxOption
-        (theirs, consumed.getOrElse(floor).toString)
+        val page = documents.flatMap: document =>
+          Option(document.getTimestamp("postedAt"))
+            .map(at => Option(document.getString("from")).getOrElse("") -> at.toDate.toInstant)
+        (theirs, AccountSessions.nextCursor(page, mine, floor).toString)
 
   /** Ends whichever session is active and leaves it as a record. The decision and both document changes are one
     * transaction, so a concurrent takeover cannot leave the account pointing at a completed session or clear a newer

@@ -32,6 +32,18 @@ object PeerSignalling extends BackendPlugin:
       Method.GET / "live" / "signal" -> handler((request: Request) => waiting(request))
     )
 
+  /** What a client reports about a pairing rather than as a step in one.
+    *
+    * Both ends already ignore these on the way in, so filing them apart from the exchange costs a reader nothing and
+    * keeps the mailbox to the messages pairing actually depends on. See [[AccountSchema.peerDiagnostics]].
+    */
+  private[sessions] def isDiagnostic(kind: String): Boolean = kind == "state"
+
+  /** The message that begins an attempt. The watcher offers and the counter answers, so an offer is the one kind that
+    * says a new exchange has started and the ones before it are over.
+    */
+  private[sessions] def opensAnAttempt(kind: String): Boolean = kind == "offer"
+
   private def asUser[A](
       request: Request,
       act: (String, Request) => ZIO[Requires, Nothing, Response]
@@ -56,7 +68,15 @@ object PeerSignalling extends BackendPlugin:
             for
               keeper <- AccountSessions.store(firestore)
               now <- Clock.instant
-              _ <- keeper.postSignal(account, signal.from.toString, signal.kind, signal.body, signal.peer, now)
+              _ <-
+                if PeerSignalling.isDiagnostic(signal.kind) then
+                  keeper.postDiagnostic(account, signal.from.toString, signal.kind, signal.body, signal.peer, now)
+                else keeper.postSignal(account, signal.from.toString, signal.kind, signal.body, signal.peer, now)
+              // An offer opens a fresh attempt, so everything older than the read window is finished with. Failing to
+              // tidy up is not a reason to refuse the offer, which is the part the two devices are waiting on.
+              _ <- ZIO
+                .when(PeerSignalling.opensAnAttempt(signal.kind))(keeper.prunePeerSignals(account, now))
+                .catchAll(error => ZIO.logWarningCause("Could not prune the peer post box", Cause.fail(error)))
             yield noStore(Response.status(Status.NoContent))
       yield response
     filed.foldZIO(
