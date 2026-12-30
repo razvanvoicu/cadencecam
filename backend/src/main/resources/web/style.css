@@ -1783,6 +1783,10 @@ button,
   background: #14171a;
   border: 1px solid var(--dash-line);
   border-radius: 14px;
+  cursor: default;
+}
+
+.exercise-row.selectable {
   cursor: pointer;
 }
 

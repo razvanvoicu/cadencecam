@@ -579,7 +579,7 @@ private[sessions] final class AccountSessionStore(firestore: Firestore, idleAfte
           .flatten
           .fold(ZIO.none): stored =>
             stored.fromJson[AccountSettings] match
-              case Right(settings) => ZIO.some(settings)
+              case Right(settings) => ZIO.some(settings.withoutSelection)
               case Left(details)   =>
                 ZIO.logWarning(s"Ignoring unreadable account settings: $details").as(None)
 
@@ -587,7 +587,7 @@ private[sessions] final class AccountSessionStore(firestore: Firestore, idleAfte
     GoogleFuture
       .fromApiFuture(
         account(name).set(
-          Map[String, AnyRef](AccountSchema.settings -> settings.toJson).asJava,
+          Map[String, AnyRef](AccountSchema.settings -> settings.withoutSelection.toJson).asJava,
           com.google.cloud.firestore.SetOptions.merge()
         )
       )

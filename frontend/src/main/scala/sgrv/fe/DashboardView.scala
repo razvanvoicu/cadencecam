@@ -10,9 +10,9 @@ import scala.scalajs.js
 /** The dashboard that watches whichever device is acquiring for this account.
   *
   * It holds no count of its own. The raw measurement is a copy of what the acquirer last said, while this dashboard
-  * resolves the shared exercise id against its own settings and calculates calories locally. Start asks the counter to
-  * open the workout; Stop freezes this dashboard's own conclusion and writes it directly to history before asking the
-  * counter only to halt.
+  * resolves its local exercise choice against the shared settings and calculates calories locally. Start asks the
+  * counter to open the workout; Stop freezes this dashboard's own conclusion and writes it directly to history before
+  * asking the counter only to halt.
   */
 private[fe] object DashboardView:
   def apply(
@@ -26,7 +26,11 @@ private[fe] object DashboardView:
       logoutAllDevices: () => Unit,
       confirmForget: () => Unit
   ): Element =
-    val controller = DashboardController(api.http, settingsPanel.settings.now().selected)
+    val controller = DashboardController(api.http)
+    // A choice belongs to this dashboard. Another dashboard may use the same readings with a different exercise and
+    // calculate a different calorie figure; only the one where Stop is pressed contributes its choice to history.
+    val selectionStorage = DashboardSelectionStore.currentTab
+    val selectedExercise = Var(selectionStorage.flatMap(DashboardSelectionStore.load))
     val menuOpen = Var(false)
     val workoutBusy = Var(false)
     val workoutFailure = Var(Option.empty[String])
@@ -42,7 +46,7 @@ private[fe] object DashboardView:
       * the same arithmetic and, worse, could disagree about which reading they were describing.
       */
     val selectedSettings = settingsPanel.settings.signal
-      .combineWith(controller.exerciseId)
+      .combineWith(selectedExercise.signal)
       .map((settings, exerciseId) => DashboardWorkout.selectedSettings(settings, exerciseId))
 
     val figures = controller.reading
@@ -51,8 +55,8 @@ private[fe] object DashboardView:
         val counted = latest.fold(0)(_.reps)
         val elapsedMinutes = latest.fold(0.0)(_.elapsedSeconds) / 60.0
         val cadenceSum = latest.fold(0.0)(_.cadenceSum)
-        val calories = settings.fold(0.0)(Effort.calories(counted, cadenceSum, _))
-        val burn = settings.flatMap(Effort.burn(marks, _))
+        val calories = Effort.calories(counted, cadenceSum, settings)
+        val burn = Effort.burn(marks, settings)
         (counted, elapsedMinutes, calories, Effort.pace(marks), burn)
 
     val boundary =
@@ -104,17 +108,11 @@ private[fe] object DashboardView:
     /** Freezes this dashboard's reading and settings before starting either asynchronous action. */
     def stopWorkout(): Unit =
       if !workoutBusy.now() then
-        val command = for
-          reading <- controller.currentReading.filter(_.active)
-          stop <- DashboardWorkout.stop(
-            reading,
-            settingsPanel.settings.now(),
-            controller.currentExerciseId
-          )
-        yield stop
+        val command = controller.currentReading.filter(_.active).map: reading =>
+          DashboardWorkout.stop(reading, settingsPanel.settings.now(), selectedExercise.now())
         command match
           case None =>
-            workoutFailure.set(Some("The selected exercise is not available on this dashboard."))
+            workoutFailure.set(Some("There is no active workout reading to stop. Try again."))
           case Some(stop) =>
             workoutBusy.set(true)
             workoutFailure.set(None)
@@ -168,7 +166,7 @@ private[fe] object DashboardView:
     lazy val dashboardRoot: HtmlElement = div(
       cls := "dashboard-view",
       typographyInputs --> (_ => scheduleTypography()),
-      settingsPanel.settings.signal.map(_.selected).distinct --> controller.chooseExercise,
+      selectedExercise.signal --> (choice => selectionStorage.foreach(DashboardSelectionStore.save(_, choice))),
       onMountCallback { _ =>
         typographyRoot = Some(dashboardRoot.ref)
         controller.connect()
@@ -194,16 +192,12 @@ private[fe] object DashboardView:
             cls := "dashboard-title",
             h1(
               cls := "screen-title",
-              child.text <-- selectedSettings.map:
-                case Some(settings) => settings.selectedExercise.fold("Counting")(_.name)
-                case None           => "Exercise unavailable"
+              child.text <-- selectedSettings.map(_.selectedExercise.fold("Counting")(_.name))
             ),
             span(
               cls := "dashboard-basis",
-              child.text <-- selectedSettings.map:
-                case Some(settings) =>
-                  s"factor ${Effort.factorText(settings.factor)} · ${Effort.modeText(settings.countsBy)}"
-                case None => "settings out of date"
+              child.text <-- selectedSettings.map: settings =>
+                s"factor ${Effort.factorText(settings.factor)} · ${Effort.modeText(settings.countsBy)}"
             )
           ),
           div(
@@ -244,7 +238,7 @@ private[fe] object DashboardView:
         ),
         Menu.sheet(
           menuOpen,
-          menuItem("Settings", () => settingsPanel.open()),
+          menuItem("Settings", () => settingsPanel.openForDashboard(selectedExercise)),
           menuItem("History", () => historyPanel.open()),
           Menu.item(
             menuOpen,

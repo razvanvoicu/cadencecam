@@ -36,7 +36,11 @@ browser, which can also be installed to the home screen.
    need to be on the same network — and shows reps and calories, each with the pace over the last ten reps and a
    projection to the next half-hour mark. Its ↺ resets the counter from across the room.
 3. **Settings** (dashboard or counter menu): your weight, and the exercises you do, each with a factor and a choice of
-   whether energy is worked out from the rep count or from the rep frequency, where faster reps count for more.
+   whether energy is worked out from the rep count or from the rep frequency, where faster reps count for more. On a
+   dashboard, tap an exercise to use it there. Saving shares the exercise definitions, weight and factors with the
+   account, while the current exercise choice stays in that dashboard's browser tab, including across a reload. A
+   counter can edit the shared definitions but does not choose an exercise. If a previously chosen exercise has been
+   removed, that dashboard uses the generic ``Counting`` basis and its default factor until another exercise is chosen.
    Calories are ``measure × weight in kg × factor / 100``; the measure is the number of reps, or for frequency the sum
    of each rep's rate in reps per second. The factor is yours to calibrate against your equipment, and starts at 1.25.
 4. **History** (dashboard menu): every workout, newest first, with when it started, how long it ran, its reps and its
@@ -73,9 +77,10 @@ them (``sgrv.fe.live.PeerLink``). The offer, the answer and the ICE candidates a
 ``/live/signal`` routes, and no STUN or TURN server is configured, which is why the two must share a network. The
 counter sends a ``LiveReading`` whenever what it would say changes — the count, its status line, the elapsed time,
 the accumulated cadence — and each dashboard works pace, calories and projections out of that raw measurement and its
-own settings (``sgrv.fe.Effort``). An exercise change travels as an opaque id to the counter, which merely includes it
-in the state sent to connected dashboards; it never reads the exercise's factor or calculates calories. Dashboard
-commands such as reset and capture a trace travel back on the same channel as ``LiveCommand``.
+own settings (``sgrv.fe.Effort``). Each dashboard chooses its own exercise locally, so two dashboards can show
+different calorie estimates from the same raw reading. The counter never receives an exercise choice, factor or
+calorie result. Dashboard commands such as reset and capture a trace travel back on the same channel as
+``LiveCommand``.
 
 **The account's session** is the record a workout leaves behind (``sgrv.be.sessions``). Taking the counter's role
 (``POST /live/acquirer``) establishes which device owns the role. Start opens a raw workout in Firestore and the
@@ -397,7 +402,7 @@ Everything the backend keeps is in the project's ``(default)`` Firestore databas
    report, and a device taking the role over changes it without starting a new workout. Every accepted report moves
    ``lastRepAt``; a session whose mark is older than ``COUNTING_IDLE_MINUTES`` (ten by default) is closed as ``Idle``
    by whichever request next looks at it — there is no timer. Closed sessions are kept, because they are the
-   history. A dashboard Stop freezes that dashboard's locally calculated calories and the chosen exercise's factor,
+   history. A dashboard Stop freezes that dashboard's locally calculated calories and its chosen exercise's factor,
    weight and counting mode in the history row at the moment Stop is pressed. A counter Stop or automatic closure has
    no dashboard conclusion to store and leaves those optional snapshot fields absent.
 
@@ -1062,6 +1067,13 @@ dashboard and back, then into the counter, taking over if another device holds t
 counter is real: it takes the role for the signed-in account, though it does not open a workout until Start is pressed.
 Since it attaches to the same coverage-instrumented backend ``launchTestBrowser`` started, this traffic accumulates
 into the same measurement data as everything else.
+
+``sgrv.e2e.WebCounterConnectionE2ESuite`` checks the web counter and dashboard together. With the local Firestore
+emulator and backend running, create an invitation in the emulator, set ``E2E_INVITATION_USERNAME`` and
+``E2E_INVITATION_CODE`` from its credential file, then run
+``sbt 'e2etest/testOnly sgrv.e2e.WebCounterConnectionE2ESuite'``. The test uses two headless Chrome sessions to verify
+that the dashboard receives a reading and can Start and Stop a workout through the counter. It skips during an ordinary
+E2E run without those credentials.
 
 Rendering README.rst to HTML
 -----------------------------

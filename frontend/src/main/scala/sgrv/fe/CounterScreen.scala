@@ -2,7 +2,7 @@ package sgrv.fe
 
 import com.raquo.laminar.api.L.*
 import org.scalajs.dom
-import sgrv.api.{ExerciseSelection, LiveCommand, LiveReading, LiveState, PeerRole, RepProgress, WorkoutAction}
+import sgrv.api.{LiveCommand, LiveReading, LiveState, PeerRole, RepProgress, WorkoutAction}
 import sgrv.fe.acquire.{
   Adjustable,
   Camera,
@@ -119,9 +119,6 @@ private[fe] object CounterScreen:
     val ownershipRequests = RequestScope()
     val workoutRequests = RequestScope()
     var ownershipPolling = Option.empty[Int]
-    // The counter remembers only the opaque choice it is relaying. It never resolves the id into settings or calories.
-    var relayedExercise = Option.empty[ExerciseSelection]
-
     val video = videoTag(cls := "camera-video")
     val frozen = canvasTag(
       cls := "camera-freeze",
@@ -172,9 +169,7 @@ private[fe] object CounterScreen:
       if !lastPublished.contains(reading) then
         // To whoever is watching, over their own link. Nothing is published when nobody is: a count with no audience is
         // the ordinary case, and there is no server left to tell.
-        if peer.send(
-            LiveState(acquiring = true, reading = Some(reading), exerciseSelection = relayedExercise).toJson
-          )
+        if peer.send(LiveState(acquiring = true, reading = Some(reading)).toJson)
         then lastPublished = Some(reading)
 
     def countSample(sample: Sample): Unit =
@@ -377,7 +372,7 @@ private[fe] object CounterScreen:
         )
       else capture.set(CaptureState.Failed("nothing recorded yet"))
 
-    /** Acts on what a watching device asks: a reset, or a recording of the signal.
+    /** Acts on what a watching device asks: workout controls, a reset, or a recording of the signal.
       *
       * The acquirer is the authority throughout: a command is a request to do the same thing this device's own controls
       * do, not a way to set the count from outside.
@@ -388,10 +383,9 @@ private[fe] object CounterScreen:
         case Right(LiveCommand.Start)              => startWorkout()
         case Right(LiveCommand.Stop)               => stopWorkout()
         case Right(LiveCommand.DashboardStopped)   => dashboardStopped()
-        case Right(LiveCommand.SelectExercise(id)) =>
-          relayedExercise = Some(ExerciseSelection(id))
-          lastPublished = None
-          publish()
+        // Kept as an inert wire case for an older dashboard still running across a web deployment. Selection belongs
+        // to each dashboard and the counter must not hold or relay it.
+        case Right(LiveCommand.SelectExercise(_)) => ()
         case Right(LiveCommand.CaptureTrace(note)) => captureTrace(note)
         case Left(details)                         => dom.console.warn(s"Ignoring an unreadable command: $details")
 

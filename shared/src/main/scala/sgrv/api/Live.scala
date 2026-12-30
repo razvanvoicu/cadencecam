@@ -70,11 +70,8 @@ object LiveReading:
 final case class LiveState(
     acquiring: Boolean,
     reading: Option[LiveReading] = None,
-    /** The last exercise selection a dashboard asked the counter to relay.
-      *
-      * Nested so `None` means "this older counter has no selection update", while `Some(ExerciseSelection(None))`
-      * deliberately means that no configured exercise is selected. The counter treats the id as opaque and never reads
-      * the exercise's weight, factor or calorie result.
+    /** Legacy wire field. Older counters can still include a relayed selection while a dashboard is running a newer
+      * build. New dashboards ignore it because every dashboard chooses its own exercise.
       */
     exerciseSelection: Option[ExerciseSelection] = None
 )
@@ -82,7 +79,7 @@ final case class LiveState(
 object LiveState:
   given JsonCodec[LiveState] = DeriveJsonCodec.gen[LiveState]
 
-/** An exercise choice relayed between dashboards through the counter. */
+/** Legacy wire shape retained so a newer dashboard can read a state sent by an older counter. */
 @jsonNoExtraFields
 final case class ExerciseSelection(exerciseId: Option[String])
 
@@ -91,8 +88,8 @@ object ExerciseSelection:
 
 /** What a watching device asks the acquirer to do.
   *
-  * Deliberately a closed set rather than anything resembling remote control: a dashboard may ask for the two things its
-  * own buttons offer, and the acquirer decides what they mean.
+  * Deliberately a closed set rather than anything resembling remote control: a dashboard may ask for the actions its
+  * own controls offer, and the acquirer decides what they mean. The selection case remains only for older clients.
   */
 enum LiveCommand:
   case Reset
@@ -102,7 +99,7 @@ enum LiveCommand:
   /** The dashboard has already stored the completed workout and the counter only needs to stop acquiring into it. */
   case DashboardStopped
 
-  /** Relayed unchanged to every connected dashboard. The counter never resolves the id into exercise settings. */
+  /** Legacy command accepted without effect by newer counters. A dashboard's choice stays on that dashboard. */
   case SelectExercise(exerciseId: Option[String])
 
   /** `note` says who asked and why, and ends up on the recording itself.

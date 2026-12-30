@@ -26,8 +26,8 @@ class AccountSettingsSuite extends munit.FunSuite:
       selected = Some("cycle")
     )
 
-  test("settings round-trip through the shape both ends agree on"):
-    assertEquals(AccountSettingsRoute.parse(settings.toJson), Right(settings))
+  test("account settings drop a dashboard's selection before saving"):
+    assertEquals(AccountSettingsRoute.parse(settings.toJson), Right(settings.withoutSelection))
 
   test("an account that has never said anything has settings, and they are the ones it started with"):
     assertEquals(AccountSettings.Initial.countsBy, CountsBy.RepCount)
@@ -56,7 +56,7 @@ class AccountSettingsSuite extends munit.FunSuite:
     assert(AccountSettingsRoute.parse(settings.copy(weightKilograms = -80.0).toJson).isLeft)
     assert(AccountSettingsRoute.parse(settings.copy(exercises = Seq(cycling.copy(factor = 0.0))).toJson).isLeft)
 
-  test("two exercises cannot share an identity, which is what the selection is by"):
+  test("two exercises cannot share an identity, which is what each dashboard selects by"):
     val twice = settings.copy(exercises = Seq(cycling, cycling.copy(name = "Something else")))
 
     assert(AccountSettingsRoute.parse(twice.toJson).isLeft)
@@ -64,8 +64,10 @@ class AccountSettingsSuite extends munit.FunSuite:
   test("an exercise with no name is refused, since nothing on the dashboard could say which it was"):
     assert(AccountSettingsRoute.parse(settings.copy(exercises = Seq(cycling.copy(name = "  "))).toJson).isLeft)
 
-  test("a selection naming an exercise that is not there is dropped rather than kept"):
-    // Kept, it would leave the dashboard reporting the default factor while the settings screen showed a chosen row.
+  test("an older client's selection is discarded even when it names an exercise that exists"):
+    assertEquals(AccountSettingsRoute.parse(settings.toJson).map(_.selected), Right(None))
+
+  test("a stale selection naming an exercise that is not there is also discarded"):
     val stale = settings.copy(selected = Some("deleted"))
 
     assertEquals(AccountSettingsRoute.parse(stale.toJson).map(_.selected), Right(None))

@@ -26,8 +26,17 @@ private[fe] final class SettingsPanel(api: ApiClient):
     */
   val isOpen: Var[Boolean] = Var(false)
   private val loadRequests = RequestScope()
+  private var dashboardSelection = Option.empty[Var[Option[String]]]
 
-  def open(): Unit = isOpen.set(true)
+  /** The counter can edit the shared definitions, but has no exercise choice of its own. */
+  def open(): Unit =
+    dashboardSelection = None
+    isOpen.set(true)
+
+  /** A dashboard edits the same shared definitions and also chooses its own current exercise. */
+  def openForDashboard(selection: Var[Option[String]]): Unit =
+    dashboardSelection = Some(selection)
+    isOpen.set(true)
 
   /** Reads the account's settings. Called when a session is confirmed, which is what "on every login" means here.
     *
@@ -46,7 +55,10 @@ private[fe] final class SettingsPanel(api: ApiClient):
     * inside it.
     */
   def view(): Element =
-    val draft = Var(settings.now())
+    val selectionTarget = dashboardSelection
+    val initialShared = settings.now().withoutSelection
+    val draft = Var(initialShared)
+    val draftSelection = Var(selectionTarget.flatMap(_.now()))
     val saving = Var(false)
     val failed = Var(Option.empty[String])
     val saveRequests = RequestScope()
@@ -54,24 +66,35 @@ private[fe] final class SettingsPanel(api: ApiClient):
     def close(): Unit =
       saveRequests.invalidate()
       isOpen.set(false)
+      dashboardSelection = None
 
     def commit(): Unit =
       if !saving.now() then
-        saving.set(true)
         failed.set(None)
-        val next = draft.now()
-        saveRequests.run(api.saveAccountSettings(next)): outcome =>
-          saving.set(false)
-          outcome match
-            case Right(_) =>
-              // From the draft rather than from another request: the screens behind this one should show the new
-              // figures the moment it closes, not one round trip later.
-              settings.set(next)
-              close()
-            case Left(ApiError.Http(_, status, _)) =>
-              failed.set(Some(s"The server would not save these settings (HTTP $status)."))
-            case Left(error) =>
-              failed.set(Some(error.message))
+        // The selected exercise is local to the dashboard. Only the definitions and the account's numeric settings
+        // travel to the backend, even if an older stored settings document still has a legacy selected field.
+        val next = draft.now().withoutSelection
+        val localChoice = draftSelection.now().filter(id => next.exercises.exists(_.id == id))
+        if !SettingsPanel.sharedChanged(initialShared, next) then
+          // Choosing a different exercise alone is not an account edit. In particular, an older dashboard must not
+          // overwrite definitions another one has since saved just because its user chose a local exercise.
+          selectionTarget.foreach(_.set(localChoice))
+          close()
+        else
+          saving.set(true)
+          saveRequests.run(api.saveAccountSettings(next)): outcome =>
+            saving.set(false)
+            outcome match
+              case Right(_) =>
+                // From the draft rather than from another request: the screens behind this one should show the new
+                // figures the moment it closes, not one round trip later.
+                settings.set(next)
+                selectionTarget.foreach(_.set(localChoice))
+                close()
+              case Left(ApiError.Http(_, status, _)) =>
+                failed.set(Some(s"The server would not save these settings (HTTP $status)."))
+              case Left(error) =>
+                failed.set(Some(error.message))
 
     /** A number the user types, committed only after leaving the field and only when it parses above zero.
       *
@@ -130,11 +153,10 @@ private[fe] final class SettingsPanel(api: ApiClient):
       def now(): ExerciseType = draft.now().exercises.find(_.id == id).getOrElse(initial)
 
       div(
-        cls := "exercise-row",
-        cls("chosen") <-- draft.signal.map(_.selected.contains(id)),
-        // The whole row selects, because "which exercise is this dashboard reporting" is the question the screen is
-        // mostly opened to answer, and a radio button hidden among the fields answers it too quietly.
-        onClick --> (_ => draft.update(current => current.copy(selected = Some(id)))),
+        cls := (if selectionTarget.nonEmpty then "exercise-row selectable" else "exercise-row"),
+        cls("chosen") <-- draftSelection.signal.map(_.contains(id)),
+        // The whole row selects on a dashboard. On a counter there is no local dashboard choice to change.
+        onClick --> (_ => if selectionTarget.nonEmpty then draftSelection.set(Some(id))),
         div(
           cls := "exercise-identity",
           input(
@@ -188,23 +210,22 @@ private[fe] final class SettingsPanel(api: ApiClient):
           "×",
           onClick --> { event =>
             event.stopPropagation()
-            draft.update: current =>
-              current.copy(
-                exercises = current.exercises.filterNot(_.id == id),
-                selected = current.selected.filterNot(_ == id)
-              )
+            draft.update(current => current.copy(exercises = current.exercises.filterNot(_.id == id)))
+            draftSelection.update(_.filterNot(_ == id))
           }
         )
       )
 
     def addExercise(): Unit =
-      draft.update: current =>
-        val id = f"e${js.Date.now().toLong}%d-${scala.util.Random.nextInt(0x1000)}%03x"
-        current.copy(
-          exercises = current.exercises :+ ExerciseType(id, "", None, CountsBy.RepCount, current.defaultFactor),
-          // A new exercise is almost always the one about to be done, and selecting it saves the second tap.
-          selected = Some(id)
+      val id = f"e${js.Date.now().toLong}%d-${scala.util.Random.nextInt(0x1000)}%03x"
+      draft.update(current =>
+        current.copy(exercises =
+          current.exercises :+ ExerciseType(id, "", None, CountsBy.RepCount, current.defaultFactor)
         )
+      )
+      // On a dashboard a new exercise is usually the one about to be done; select it without sending the choice to
+      // the account. A counter has no exercise selection to update.
+      if selectionTarget.nonEmpty then draftSelection.set(Some(id))
 
     div(
       cls := "settings-overlay",
@@ -280,13 +301,17 @@ private[fe] final class SettingsPanel(api: ApiClient):
                 case true  =>
                   p(
                     cls := "field-hint",
-                    "With no exercise chosen the dashboard counts reps at the default factor."
+                    "With no exercises defined, a dashboard counts reps at the default factor."
                   )
           ),
           p(
             cls := "settings-explainer",
-            "The chosen exercise drives the dashboard. Rep count multiplies reps by weight and factor; frequency " +
-              "sums each rep's rate instead, so faster reps count for more."
+            if selectionTarget.nonEmpty then
+              "Tap an exercise to use it on this dashboard. That choice stays here; Save shares the exercise " +
+                "definitions and factors. Rep count multiplies reps by weight and factor; frequency sums each rep's rate."
+            else
+              "Save shares the exercise definitions and factors with dashboards. Rep count multiplies reps by weight " +
+                "and factor; frequency sums each rep's rate."
           )
         ),
         child <-- failed.signal.map:
@@ -307,6 +332,10 @@ private[fe] final class SettingsPanel(api: ApiClient):
     )
 
 private[fe] object SettingsPanel:
+  /** A selection alone is local and must not produce a backend settings write. */
+  def sharedChanged(before: AccountSettings, after: AccountSettings): Boolean =
+    before.withoutSelection != after.withoutSelection
+
   /** Parses text only at the commit boundary chosen by the field above, preserving an explicitly typed value rather
     * than snapping it to the increment used by the +/- controls.
     */

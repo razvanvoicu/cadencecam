@@ -99,8 +99,8 @@ object AccountSettingsRoute extends BackendPlugin:
               if ids.distinct.sizeIs != ids.size then Left("Two exercises share an id")
               else if settings.exercises.exists(_.name.trim.isEmpty) then Left("An exercise has no name")
               else
-                // A selection naming an exercise that is not there would leave the dashboard reporting the default
-                // factor while the settings screen showed a chosen row; dropping it makes the two agree.
-                Right(settings.copy(selected = settings.selected.filter(ids.contains)))
+                // Older clients may still send a selected id. It is a dashboard-local choice and never belongs in the
+                // account's shared settings, even when it names a valid exercise.
+                Right(settings.withoutSelection)
 
   private def noStore(response: Response): Response = response.addHeader(Header.CacheControl.NoStore)

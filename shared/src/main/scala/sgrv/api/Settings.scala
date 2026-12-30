@@ -64,10 +64,10 @@ final case class ExerciseType(
 object ExerciseType:
   given JsonCodec[ExerciseType] = DeriveJsonCodec.gen[ExerciseType]
 
-/** Everything an account has set, held on the account's own record and read back on every login.
+/** Shared settings held on the account's record and read back on every login.
   *
-  * On the account rather than on the device: the weight and the exercises belong to the person, and a dashboard opened
-  * on a tablet must show the same figures as the same account opened anywhere else.
+  * Weight and exercise definitions belong to the account, so another tablet can use them. Each dashboard chooses its
+  * own exercise from those definitions and can therefore show a different calorie figure from the same reading.
   */
 @jsonNoExtraFields
 final case class AccountSettings(
@@ -77,12 +77,14 @@ final case class AccountSettings(
     /** What a new exercise starts at until it is given its own. */
     defaultFactor: Double = AccountSettings.InitialFactor,
     exercises: Seq[ExerciseType] = Seq.empty,
-    /** Which exercise the dashboard is reporting. `None` while the account has none, or while the one it named has been
-      * deleted -- in which case the dashboard falls back to counting reps at the default factor rather than showing
-      * nothing.
+    /** A transient dashboard choice kept in this shape to read older settings JSON and to reuse the calculation helpers
+      * below. The backend strips it on reads and writes; each dashboard applies its own choice to a local copy.
       */
     selected: Option[String] = None
 ):
+  /** The account-wide settings, without a dashboard's local choice. */
+  def withoutSelection: AccountSettings = copy(selected = None)
+
   def selectedExercise: Option[ExerciseType] = selected.flatMap(id => exercises.find(_.id == id))
 
   /** How the chosen exercise is measured, or how an account that has chosen none is. */
