@@ -1,5 +1,6 @@
 package sgrv.be.sessions
 
+import com.google.cloud.Timestamp
 import sgrv.api.{LiveCommand, PeerRole, PeerSignal, PeerSignals}
 import sgrv.be.core.{AccessPolicy, CapabilityRegistry, PluginStatus, RouteDiscovery}
 import zio.*
@@ -80,6 +81,15 @@ class PeerSignallingSuite extends munit.FunSuite:
     val read = Seq("Counter" -> noon, "Watcher" -> theirs, "Counter" -> noon.plusMillis(20))
 
     assertEquals(AccountSessions.nextCursor(read, "Counter", noon.minusSeconds(1)), theirs)
+
+  test("a Firestore signal cursor preserves the sub-millisecond timestamp"):
+    val posted = Instant.parse("2026-11-04T12:00:00.123456Z")
+    val stored = Timestamp.ofTimeSecondsAndNanos(posted.getEpochSecond, posted.getNano)
+    val cursor = AccountSessions.signalInstant(stored)
+
+    assertEquals(cursor, posted)
+    assertEquals(AccountSessions.nextCursor(Seq("Watcher" -> cursor), "Counter", noon), posted)
+    assert(cursor.isAfter(posted.truncatedTo(java.time.temporal.ChronoUnit.MILLIS)))
 
   test("a full page of the caller's own messages does not strand it"):
     // Precisely what stopped a dashboard pairing: the mailbox held a drift of one end's own messages, the page filled

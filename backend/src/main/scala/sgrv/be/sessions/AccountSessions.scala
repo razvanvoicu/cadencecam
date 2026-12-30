@@ -192,6 +192,12 @@ private[sessions] object AccountSessions:
       .orElse(Option.when(page.sizeIs >= peerPage)(page.map(_._2).max))
       .getOrElse(floor)
 
+  /** Firestore keeps the fractional part of a timestamp. `toDate` loses everything below a millisecond, putting the
+    * cursor before a signal already handed over and making that signal appear again on every poll.
+    */
+  private[sessions] def signalInstant(at: Timestamp): Instant =
+    Instant.ofEpochSecond(at.getSeconds, at.getNanos.toLong)
+
   /** The account's store, with the configured timeout. */
   def store(firestore: Firestore): ZIO[Any, Nothing, AccountSessionStore] =
     idleAfter.map(AccountSessionStore(firestore, _))
@@ -808,7 +814,7 @@ private[sessions] final class AccountSessionStore(firestore: Firestore, idleAfte
         }
         val page = documents.flatMap: document =>
           Option(document.getTimestamp("postedAt"))
-            .map(at => Option(document.getString("from")).getOrElse("") -> at.toDate.toInstant)
+            .map(at => Option(document.getString("from")).getOrElse("") -> AccountSessions.signalInstant(at))
         (theirs, AccountSessions.nextCursor(page, mine, floor).toString)
 
   /** Ends whichever session is active and leaves it as a record. The decision and both document changes are one

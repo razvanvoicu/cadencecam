@@ -68,6 +68,43 @@ private[fe] object WebRtcInterop:
     def setRemoteDescription(description: Description): Future[Unit] =
       raw.setRemoteDescription(description.raw).toFuture
     def addIceCandidate(candidate: Candidate): Future[Unit] = raw.addIceCandidate(candidate.raw).toFuture
+    def iceStatsJson(): Future[String] =
+      raw
+        .getStats()
+        .toFuture
+        .map: report =>
+          val entries = js.Array[js.Dynamic]()
+          report.forEach: (entry: js.Dynamic, _: String) =>
+            val kind = entry.selectDynamic("type").asInstanceOf[String]
+            val fields = kind match
+              case "local-candidate" | "remote-candidate" =>
+                Seq("id", "type", "address", "port", "protocol", "candidateType", "networkType", "priority")
+              case "candidate-pair" =>
+                Seq(
+                  "id",
+                  "type",
+                  "localCandidateId",
+                  "remoteCandidateId",
+                  "state",
+                  "nominated",
+                  "selected",
+                  "requestsSent",
+                  "requestsReceived",
+                  "responsesSent",
+                  "responsesReceived",
+                  "bytesSent",
+                  "bytesReceived"
+                )
+              case "transport"    => Seq("id", "type", "selectedCandidatePairId", "iceState", "dtlsState")
+              case "data-channel" => Seq("id", "type", "state", "messagesSent", "messagesReceived")
+              case _              => Seq.empty
+            if fields.nonEmpty then
+              val selected = js.Dynamic.literal()
+              fields.foreach: field =>
+                val value = entry.selectDynamic(field)
+                if value != null && !js.isUndefined(value) then selected.updateDynamic(field)(value)
+              val _ = entries.push(selected)
+          js.JSON.stringify(js.Dynamic.literal(what = "ice-stats", entries = entries))
     def close(): Unit = raw.close()
 
   def available: Boolean =
@@ -83,7 +120,11 @@ private[fe] object WebRtcInterop:
       status: Status,
       channel: String,
       links: Int,
-      held: Int
+      held: Int,
+      received: Int,
+      accepted: Int,
+      rejected: Int,
+      detail: String = ""
   ): String =
     js.JSON.stringify(
       js.Dynamic.literal(
@@ -94,7 +135,11 @@ private[fe] object WebRtcInterop:
         signalling = status.signalling,
         channel = channel,
         links = links,
-        held = held
+        held = held,
+        received = received,
+        accepted = accepted,
+        rejected = rejected,
+        detail = detail
       )
     )
 
@@ -119,6 +164,10 @@ private[fe] object WebRtcInterop:
   @js.native
   private trait NativeMessageEvent extends dom.Event:
     val data: String = js.native
+
+  @js.native
+  private trait NativeStatsReport extends js.Object:
+    def forEach(callback: js.Function2[js.Dynamic, String, Unit]): Unit = js.native
 
   @js.native
   private trait NativeDataChannel extends js.Object:
@@ -148,4 +197,5 @@ private[fe] object WebRtcInterop:
     def setLocalDescription(description: NativeDescription): js.Promise[Unit] = js.native
     def setRemoteDescription(description: NativeDescription): js.Promise[Unit] = js.native
     def addIceCandidate(candidate: NativeCandidate): js.Promise[Unit] = js.native
+    def getStats(): js.Promise[NativeStatsReport] = js.native
     def close(): Unit = js.native

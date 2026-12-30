@@ -82,6 +82,12 @@ different calorie estimates from the same raw reading. The counter never receive
 calorie result. Dashboard commands such as reset and capture a trace travel back on the same channel as
 ``LiveCommand``.
 
+Pairing diagnostics are filed under the account's ``peerDiagnostics`` collection in Firestore, keyed by the same
+``peer`` id as the offer and candidates in ``peerSignals``. Each end records connection and ICE state changes,
+candidate acceptance or rejection, negotiation errors, and snapshots of browser ICE candidate-pair statistics while
+checking. When a direct connection fails, the pair's request and response counters distinguish a missing or rejected
+candidate from connectivity checks that received no reply.
+
 **The account's session** is the record a workout leaves behind (``sgrv.be.sessions``). Taking the counter's role
 (``POST /live/acquirer``) establishes which device owns the role. Start opens a raw workout in Firestore and the
 counter reports only its count, cadence and elapsed time every ten seconds (``POST /countingSession/reps``). When Stop

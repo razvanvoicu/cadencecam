@@ -5,6 +5,7 @@ import org.scalajs.dom
 import scala.concurrent.ExecutionContext.Implicits.global
 import scala.scalajs.js
 import scala.scalajs.js.Thenable.Implicits.*
+import scala.util.{Failure, Success}
 import sgrv.api.{PeerRole, PeerSignal, PeerSignals}
 import sgrv.fe.HttpService
 import sgrv.fe.browser.WebRtcInterop
@@ -63,11 +64,23 @@ private[fe] final class PeerLink(
     var waiting = Vector.empty[Candidate]
     var remoteReady = false
     var acted = Set.empty[String]
+    var received = 0
+    var accepted = 0
+    var rejected = 0
+    var statsTimer = Option.empty[Int]
+
+  private final case class PendingCandidates(atMillis: Double, signals: Vector[PeerSignal])
 
   private var links = Map.empty[String, Link]
+  // A candidate can be filed before its offer. Hold it briefly, without creating an offerless peer that would remain
+  // after the attempt fails and the same candidate is replayed by an old cursor.
+  private var pendingCandidates = Map.empty[String, PendingCandidates]
   private var cursor: Option[String] = None
   private var polling: Option[Int] = None
   private var wanted = false
+
+  private[live] def connectionCount: Int = links.size
+  private[live] def pendingCount: Int = pendingCandidates.size
 
   /** A watcher's current attempt. A reconnect gets a new name so the counter cannot mistake its new offer for the
     * already-consumed exchange belonging to the broken connection.
@@ -102,9 +115,11 @@ private[fe] final class PeerLink(
     stopPolling()
     links.values.foreach(shutDown)
     links = Map.empty
+    pendingCandidates = Map.empty
     watchers.set(0)
 
   private def shutDown(link: Link): Unit =
+    stopStats(link)
     link.channel.foreach(one =>
       try one.close()
       catch case _: Throwable => ()
@@ -131,7 +146,17 @@ private[fe] final class PeerLink(
         links = links.updated(peerId, link)
 
         peer.onIceCandidate(candidate => file(PeerSignal(role, "candidate", candidate.json, peerId)))
-        peer.onIceConnectionStateChange(() => report(link, "ice"))
+        peer.onIceConnectionStateChange: () =>
+          report(link, "ice")
+          peer.status.ice match
+            case "checking" =>
+              snapshotStats(link)
+              if link.statsTimer.isEmpty then
+                link.statsTimer = Some(dom.window.setInterval(() => snapshotStats(link), 5000))
+            case "connected" | "completed" | "disconnected" | "failed" =>
+              snapshotStats(link)
+              stopStats(link)
+            case _ => ()
         peer.onIceGatheringStateChange(() => report(link, "gathering"))
         peer.onConnectionStateChange: () =>
           report(link, "connection")
@@ -146,6 +171,7 @@ private[fe] final class PeerLink(
               .createOffer()
               .flatMap(offer => peer.setLocalDescription(offer).map(_ => offer))
               .map(offer => file(PeerSignal(role, "offer", offer.json, peerId)))
+              .recover { case error => report(link, "negotiation-error", error.toString) }
           case PeerRole.Counter =>
             peer.onDataChannel(channel => adopt(link, channel))
         link
@@ -173,6 +199,7 @@ private[fe] final class PeerLink(
   private def adopt(link: Link, created: Channel): Unit =
     link.channel = Some(created)
     created.onOpen: () =>
+      snapshotStats(link)
       watchers.set(links.values.count(one => one.channel.exists(_.readyState == "open")))
       phase.set("direct")
       // A counter keeps looking: another dashboard may still want a link of its own.
@@ -182,29 +209,61 @@ private[fe] final class PeerLink(
     created.onClose(() => forget(link))
 
   /** Files what a link is doing, so a pairing that fails can be read afterwards rather than watched live. */
-  private def report(link: Link, what: String): Unit =
+  private def report(link: Link, what: String, detail: String = ""): Unit =
     link.connection.foreach: peer =>
       val note = WebRtcInterop.diagnosticJson(
         what,
         peer.status,
         link.channel.map(_.readyState).getOrElse("none"),
         links.size,
-        link.waiting.size
+        link.waiting.size,
+        link.received,
+        link.accepted,
+        link.rejected,
+        detail.take(300)
       )
       file(PeerSignal(role, "state", note, link.peerId))
+
+  /** Keep snapshots during ICE checking as well as at failure: some browsers discard pair statistics on close, and the
+    * connection-state callback closes the failed peer promptly. The two ends' candidate-pair counters then say whether
+    * connectivity checks were sent and whether the other end answered them.
+    */
+  private def snapshotStats(link: Link): Unit =
+    link.connection.foreach: peer =>
+      try
+        peer
+          .iceStatsJson()
+          .onComplete:
+            case Success(body)  => file(PeerSignal(role, "state", body, link.peerId))
+            case Failure(error) => report(link, "stats-error", error.toString)
+      catch case error: Throwable => report(link, "stats-error", error.toString)
+
+  private def stopStats(link: Link): Unit =
+    link.statsTimer.foreach(dom.window.clearInterval)
+    link.statsTimer = None
 
   private def flush(link: Link, peer: Peer): Unit =
     link.remoteReady = true
     val held = link.waiting
     link.waiting = Vector.empty
-    held.foreach(candidate => add(peer, candidate))
+    held.foreach(candidate => add(link, peer, candidate))
 
-  private def add(peer: Peer, candidate: Candidate): Unit =
+  private def add(link: Link, peer: Peer, candidate: Candidate): Unit =
+    link.received += 1
     try
       val _ = peer
         .addIceCandidate(candidate)
-        .recover { case error => dom.console.warn(s"A candidate was refused: ${error.getMessage}") }
-    catch case _: Throwable => dom.console.warn("A candidate could not be added")
+        .map: _ =>
+          link.accepted += 1
+          report(link, "candidate-added")
+        .recover { case error =>
+          link.rejected += 1
+          report(link, "candidate-rejected", error.toString)
+        }
+    catch
+      case error: Throwable =>
+        link.rejected += 1
+        report(link, "candidate-rejected", error.toString)
 
   private def file(outgoing: PeerSignal): Unit =
     // Serialised before the request is built: inside the initialiser, `signal` names its own AbortSignal field.
@@ -235,16 +294,39 @@ private[fe] final class PeerLink(
           signals.foreach(receive)
         case Left(_) => ()
 
-  private def receive(signal: PeerSignal): Unit =
+  private[live] def receive(signal: PeerSignal): Unit =
     // A watcher hears only about its own exchange; a counter about each of them in turn.
     val forMe = role == PeerRole.Counter || signal.peer == mine
     if forMe && signal.kind != "state" then
-      val link = if role == PeerRole.Counter then start(signal.peer) else links.get(signal.peer).orNull
-      if link != null then
-        val fingerprint = s"${signal.kind}:${signal.body.hashCode}"
-        if !link.acted.contains(fingerprint) then
-          link.acted = link.acted + fingerprint
-          apply(link, signal)
+      if role == PeerRole.Counter then
+        signal.kind match
+          case "offer" =>
+            val link = start(signal.peer)
+            deliver(link, signal)
+            pendingCandidates.get(signal.peer).foreach(_.signals.foreach(deliver(link, _)))
+            pendingCandidates -= signal.peer
+          case "candidate" =>
+            links.get(signal.peer) match
+              case Some(link) => deliver(link, signal)
+              case None       => hold(signal)
+          case _ => ()
+      else links.get(signal.peer).foreach(deliver(_, signal))
+
+  private def deliver(link: Link, signal: PeerSignal): Unit =
+    val fingerprint = s"${signal.kind}:${signal.body.hashCode}"
+    if !link.acted.contains(fingerprint) then
+      link.acted = link.acted + fingerprint
+      apply(link, signal)
+
+  private def hold(signal: PeerSignal): Unit =
+    val now = js.Date.now()
+    pendingCandidates = pendingCandidates.filter((_, pending) => now - pending.atMillis < 120000)
+    val previous = pendingCandidates.get(signal.peer).fold(Vector.empty[PeerSignal])(_.signals)
+    pendingCandidates = (pendingCandidates +
+      (signal.peer -> PendingCandidates(now, (previous :+ signal).takeRight(16)))).toSeq
+      .sortBy(_._2.atMillis)
+      .takeRight(32)
+      .toMap
 
   private def apply(link: Link, signal: PeerSignal): Unit =
     link.connection.foreach: peer =>
@@ -255,16 +337,22 @@ private[fe] final class PeerLink(
           val description = WebRtcInterop.Description.parse(signal.body)
           val _ = peer
             .setRemoteDescription(description)
-            .map(_ => flush(link, peer))
+            .map: _ =>
+              flush(link, peer)
+              report(link, "remote-description")
             .flatMap(_ => peer.createAnswer())
             .flatMap(answer => peer.setLocalDescription(answer).map(_ => answer))
             .map(answer => file(PeerSignal(role, "answer", answer.json, link.peerId)))
+            .recover { case error => report(link, "negotiation-error", error.toString) }
         case "answer" if role == PeerRole.Watcher && state == "have-local-offer" =>
           val description = WebRtcInterop.Description.parse(signal.body)
           val _ = peer
             .setRemoteDescription(description)
-            .map(_ => flush(link, peer))
+            .map: _ =>
+              flush(link, peer)
+              report(link, "remote-description")
+            .recover { case error => report(link, "negotiation-error", error.toString) }
         case "candidate" =>
           val candidate = WebRtcInterop.Candidate.parse(signal.body)
-          if link.remoteReady then add(peer, candidate) else link.waiting = link.waiting :+ candidate
+          if link.remoteReady then add(link, peer, candidate) else link.waiting = link.waiting :+ candidate
         case _ => ()
